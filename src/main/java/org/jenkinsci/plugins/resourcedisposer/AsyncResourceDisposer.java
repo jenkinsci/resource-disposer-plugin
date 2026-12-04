@@ -48,6 +48,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import jenkins.model.Jenkins;
@@ -156,7 +157,7 @@ public class AsyncResourceDisposer extends AdministrativeMonitor implements Seri
             boolean added = backlog.add(item);
             if (added) {
                 modified = true;
-                worker.submit(item);
+                item.submitTo(worker);
             }
         }
         if (modified) {
@@ -176,7 +177,7 @@ public class AsyncResourceDisposer extends AdministrativeMonitor implements Seri
             boolean added = backlog.add(item);
             if (added) {
                 modified = true;
-                worker.submit(item);
+                item.submitTo(worker);
             }
         }
         if (modified) {
@@ -246,6 +247,9 @@ public class AsyncResourceDisposer extends AdministrativeMonitor implements Seri
         // soon.
         private transient volatile @NonNull Disposable.State lastState = Disposable.State.TO_DISPOSE;
         private transient volatile boolean inProgress;
+        // Submitted to the worker and waiting there for a free thread. Without it, the periodic rescheduling would
+        // submit an item again every minute while it waits, piling up duplicate tasks when the pool is saturated.
+        private transient AtomicBoolean queued = new AtomicBoolean();
 
         // Hold the details while persisted so eventual problems with deserializing can be diagnosed
         private @CheckForNull String disposableInfo;
@@ -279,6 +283,7 @@ public class AsyncResourceDisposer extends AdministrativeMonitor implements Seri
 
         @Override
         public void run() {
+            queued.set(false);
             // Never run more than once at a time
             if (inProgress) {
                 return;
@@ -300,6 +305,23 @@ public class AsyncResourceDisposer extends AdministrativeMonitor implements Seri
                 lastState = new Disposable.State.Thrown(ex);
             } finally {
                 inProgress = false;
+            }
+        }
+
+        /**
+         * Submit to the worker unless already waiting there.
+         *
+         * @return the future of the submitted task, or null if the item was already queued.
+         */
+        private @CheckForNull Future<?> submitTo(@NonNull ExecutorService worker) {
+            if (!queued.compareAndSet(false, true)) {
+                return null;
+            }
+            try {
+                return worker.submit(this);
+            } catch (RuntimeException ex) {
+                queued.set(false);
+                throw ex;
             }
         }
 
@@ -326,6 +348,7 @@ public class AsyncResourceDisposer extends AdministrativeMonitor implements Seri
         @SuppressFBWarnings("RCN_REDUNDANT_NULLCHECK_OF_NONNULL_VALUE")
         private Object readResolve() {
             inProgress = false;
+            queued = new AtomicBoolean();
             lastState = Disposable.State.TO_DISPOSE;
             //noinspection ConstantConditions
             if (disposable == null) {
@@ -393,12 +416,12 @@ public class AsyncResourceDisposer extends AdministrativeMonitor implements Seri
 
         persist(); // Trigger periodic updates to persist successful removals on best effort basis.
         for (WorkItem workItem : getBacklog()) {
-            if (workItem.inProgress) {
+            if (workItem.inProgress || workItem.queued.get()) {
                 // No need to reschedule
-                LOGGER.log(Level.FINE, "{0} is in progress", workItem);
+                LOGGER.log(Level.FINE, "{0} is in progress or waiting to run", workItem);
             } else {
                 LOGGER.log(Level.FINE, "Rescheduling {0}", workItem);
-                worker.submit(workItem);
+                workItem.submitTo(worker);
             }
         }
     }
@@ -414,13 +437,15 @@ public class AsyncResourceDisposer extends AdministrativeMonitor implements Seri
 
         ArrayList<Future<?>> futures = new ArrayList<>();
         for (WorkItem workItem : getBacklog()) {
-            if (workItem.inProgress) {
+            if (workItem.inProgress || workItem.queued.get()) {
                 // No need to reschedule
-                LOGGER.log(Level.FINE, "{0} is in progress", workItem);
+                LOGGER.log(Level.FINE, "{0} is in progress or waiting to run", workItem);
             } else {
                 LOGGER.log(Level.FINER, "Rescheduling {0}", workItem);
-                Future<?> f = worker.submit(workItem);
-                futures.add(f);
+                Future<?> f = workItem.submitTo(worker);
+                if (f != null) {
+                    futures.add(f);
+                }
             }
         }
 
@@ -439,6 +464,7 @@ public class AsyncResourceDisposer extends AdministrativeMonitor implements Seri
     public Future<WorkItem> disposeAndWait(Disposable disposable) {
         WorkItem item = new WorkItem(this, disposable);
         backlog.add(item);
+        item.queued.set(true);
         Future<WorkItem> future = worker.submit(item, item);
         persist();
         return future;

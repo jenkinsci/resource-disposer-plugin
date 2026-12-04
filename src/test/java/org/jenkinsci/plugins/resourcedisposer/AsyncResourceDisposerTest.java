@@ -49,6 +49,7 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicInteger;
 import jenkins.model.Jenkins;
 import org.htmlunit.FailingHttpStatusCodeException;
@@ -306,6 +307,55 @@ class AsyncResourceDisposerTest {
         OccupyingDisposable.signal = true;
         Thread.sleep(1000);
         assertThat(disposer.getBacklog(), iterableWithSize(MPS));
+    }
+
+    @Test
+    @Issue("https://github.com/jenkinsci/resource-disposer-plugin/issues/168")
+    void rescheduleDoesNotQueueAnItemThatIsAlreadyQueued() throws Exception {
+        AsyncResourceDisposer disposer = AsyncResourceDisposer.get();
+
+        final int MPS = AsyncResourceDisposer.MAXIMUM_POOL_SIZE;
+
+        // Occupy every worker thread
+        List<BlockingDisposable> blocking = new ArrayList<>();
+        for (int i = 0; i < MPS; i++) {
+            BlockingDisposable bd = new BlockingDisposable();
+            blocking.add(bd);
+            disposer.dispose(bd);
+        }
+        for (BlockingDisposable bd : blocking) {
+            bd.start.block();
+        }
+
+        try {
+            // Waits in the executor queue, as nothing is free to run it
+            disposer.dispose(new SuccessfulDisposable());
+            assertThat(getWorkerQueueSize(disposer), equalTo(1));
+
+            // The periodic rescheduling must not submit it again while it waits
+            for (int i = 0; i < 5; i++) {
+                disposer.reschedule();
+            }
+            assertThat(getWorkerQueueSize(disposer), equalTo(1));
+        } finally {
+            for (BlockingDisposable bd : blocking) {
+                bd.end.signal();
+            }
+        }
+
+        // Once a thread frees up, the queued item runs and is removed
+        long deadline = System.currentTimeMillis() + 10_000;
+        while (!disposer.getBacklog().isEmpty() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(50);
+        }
+        assertThat(disposer.getBacklog(), empty());
+        assertThat(getWorkerQueueSize(disposer), equalTo(0));
+    }
+
+    private static int getWorkerQueueSize(AsyncResourceDisposer disposer) throws Exception {
+        Field field = AsyncResourceDisposer.class.getDeclaredField("worker");
+        field.setAccessible(true);
+        return ((ThreadPoolExecutor) field.get(disposer)).getQueue().size();
     }
 
     private static void setInternalState(Object obj, String fieldName, Object newValue)
